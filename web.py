@@ -1,5 +1,6 @@
 # web.py
 import os
+import time
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -11,25 +12,100 @@ from sklearn.metrics import mean_squared_error, mean_absolute_error
 import tensorflow as tf
 from tensorflow.keras import layers, models, callbacks, optimizers
 
+# reproducibility
+np.random.seed(42)
+tf.random.set_seed(42)
+
 # ---------------------------
 # Minimal UI config (keep same look)
 # ---------------------------
+st.set_page_config(layout="wide")
 st.title("📈 Stock Price Predictor App")
 
 # user input same as before
 stock = st.text_input("Enter the Stock ID (Ticker)", "GOOG")
 
-# fetch data (same as before)
-end = datetime.now()
-start = datetime(end.year - 20, end.month, end.day)
-google_data = yf.download(stock, start, end, progress=False)
+# small controls to avoid unwanted retrain / redownload
+st.sidebar.header("Run controls")
+auto_train_if_missing = st.sidebar.checkbox("Auto-train missing models", value=False)
+do_train_button = st.sidebar.button("Train models now")
+cache_ttl_minutes = st.sidebar.number_input("Data cache TTL (minutes)", min_value=1, max_value=1440, value=60)
 
-st.subheader("📊 Stock Data")
+# ---------------------------
+# Helpers: safe download + cached fetch
+# ---------------------------
+@st.cache_data(ttl=60 * 60 * 24)  # default 24h; overwritten below if user changes TTL by rerunning
+def fetch_data_cached(ticker, start, end, retries=4, backoff=1.5):
+    """
+    Fetch using yfinance with retry/backoff. Cached by Streamlit to avoid rate limits.
+    """
+    last_exc = None
+    for attempt in range(retries):
+        try:
+            df = yf.download(ticker, start=start, end=end, progress=False)
+            if df is None or df.empty:
+                # return empty DataFrame (caller will handle)
+                return pd.DataFrame()
+            return df
+        except Exception as e:
+            last_exc = e
+            msg = str(e).lower()
+            # simple detection of rate limit; yfinance raises different exceptions depending on environment
+            if "rate" in msg or "too many requests" in msg or "429" in msg:
+                sleep_t = backoff ** attempt
+                time.sleep(sleep_t)
+            else:
+                # non-rate-limit error -> re-raise
+                raise
+    # if here, all retries failed
+    raise last_exc
+
+def fetch_data(ticker, start, end):
+    """
+    Wrapper to fetch data; shows user-friendly messages and handles empty results.
+    """
+    try:
+        df = fetch_data_cached(ticker, start, end)
+    except Exception as e:
+        st.error(f"Failed to download data for {ticker}: {e}")
+        return pd.DataFrame()
+    if df is None or df.empty:
+        st.warning(f"No data returned for ticker '{ticker}'. Check ticker symbol or date range.")
+        return pd.DataFrame()
+    return df
+
+# ---------------------------
+# Load data only when button is pressed (prevents auto-redownloads)
+# ---------------------------
+if 'google_data' not in st.session_state:
+    st.session_state['google_data'] = None
+
+if st.button("Load Data"):
+    end = datetime.now()
+    start = datetime(end.year - 20, end.month, end.day)
+    with st.spinner("Downloading data (may be cached)..."):
+        df = fetch_data(stock, start, end)
+    if df is None or df.empty:
+        st.session_state['google_data'] = None
+        st.stop()
+    else:
+        st.session_state['google_data'] = df
+        st.success("Data loaded and cached.")
+
+# allow using cached data if present
+google_data = st.session_state.get('google_data')
+if google_data is None:
+    st.info("No data loaded. Click **Load Data** to download stock history (cached).")
+    st.stop()
+
+# show data
+st.subheader("📊 Stock Data (head)")
 st.write(google_data.head())
 
-# handle MultiIndex Close column same as before
+# ---------------------------
+# Handle possible MultiIndex Close column
+# ---------------------------
 if isinstance(google_data.columns, pd.MultiIndex):
-    # attempt best guess
     if ('Close', stock) in google_data.columns:
         close_col = ('Close', stock)
     else:
@@ -38,36 +114,42 @@ if isinstance(google_data.columns, pd.MultiIndex):
 else:
     close_col = 'Close'
 
-# moving averages and plotting function (same look)
+if close_col not in google_data.columns:
+    st.error(f"Could not find a Close column. Columns: {list(google_data.columns)}")
+    st.stop()
+
+# moving averages and plotting function
 google_data['MA_for_250_days'] = google_data[close_col].rolling(250).mean()
 google_data['MA_for_200_days'] = google_data[close_col].rolling(200).mean()
 google_data['MA_for_100_days'] = google_data[close_col].rolling(100).mean()
 
 def plot_graph(figsize, values, full_data, extra_data=0, extra_dataset=None):
     fig = plt.figure(figsize=figsize)
-    plt.plot(values, 'orange', label='Moving Average')
-    plt.plot(full_data[close_col], 'b', label='Actual Close Price')
+    plt.plot(values, label='Moving Average')
+    plt.plot(full_data[close_col], label='Actual Close Price')
     if extra_data:
-        plt.plot(extra_dataset, 'g', label='Extra Data')
+        plt.plot(extra_dataset, label='Extra Data')
     plt.legend()
     plt.xlabel("Date")
     plt.ylabel("Price")
     plt.title("Stock Price Trends")
     return fig
 
-st.subheader("📉 Close Price vs MA (250 days)")
-st.pyplot(plot_graph((15, 6), google_data['MA_for_250_days'], google_data))
-st.subheader("📉 Close Price vs MA (200 days)")
-st.pyplot(plot_graph((15, 6), google_data['MA_for_200_days'], google_data))
-st.subheader("📉 Close Price vs MA (100 days)")
-st.pyplot(plot_graph((15, 6), google_data['MA_for_100_days'], google_data))
-st.subheader("📉 MA (100 days) vs MA (250 days)")
-st.pyplot(plot_graph((15, 6), google_data['MA_for_100_days'], google_data, 1, google_data['MA_for_250_days']))
+col_a, col_b = st.columns(2)
+with col_a:
+    st.subheader("📉 Close Price vs MA (250 days)")
+    st.pyplot(plot_graph((10, 4), google_data['MA_for_250_days'], google_data))
+    st.subheader("📉 Close Price vs MA (200 days)")
+    st.pyplot(plot_graph((10, 4), google_data['MA_for_200_days'], google_data))
+with col_b:
+    st.subheader("📉 Close Price vs MA (100 days)")
+    st.pyplot(plot_graph((10, 4), google_data['MA_for_100_days'], google_data))
+    st.subheader("📉 MA (100 days) vs MA (250 days)")
+    st.pyplot(plot_graph((10, 4), google_data['MA_for_100_days'], google_data, 1, google_data['MA_for_250_days']))
 
 # ---------------------------
 # Prepare data & aligned split
 # ---------------------------
-# keep the same splitting logic you used earlier (70% rows)
 N_rows = len(google_data)
 splitting_len = int(N_rows * 0.7)
 
@@ -110,6 +192,10 @@ X_test_un = X_all_un[train_count+val_count:]
 y_test_un = y_all_un[train_count+val_count:]
 
 st.write(f"Sequence dataset: total={total_sequences}, train={len(X_train_un)}, val={len(X_val_un)}, test={len(X_test_un)}")
+
+if len(X_train_un) == 0:
+    st.error("No training sequences found (train_count==0). Try reducing lookback or using more history.")
+    st.stop()
 
 # map test sequences to dates (for plotting)
 test_start_seq = train_count + val_count
@@ -172,77 +258,83 @@ def build_tcn(input_shape):
     return model
 
 # ---------------------------
-# File paths for saved models (same-simple UI)
+# File paths for saved models
 # ---------------------------
 LSTM_MODEL_PATH = r"Latest_stock_price_model_lstm.keras"
 TCN_MODEL_PATH = r"Latest_stock_price_model_tcn.keras"
 
 # ---------------------------
-# Training policy: auto-train if model missing (no sliders)
+# Training policy
 # ---------------------------
-auto_train_if_missing = True  # we will train models automatically if missing
-
-# small training hyperparams (fixed)
-EPOCHS = 60   # you can reduce to 20 for quick tests
+EPOCHS = 60   # keep default; change in code for faster dev
 BATCH = 32
 
-# ---------------------------
-# Load or train LSTM
-# ---------------------------
-lstm_model = None
-if os.path.exists(LSTM_MODEL_PATH):
-    try:
-        lstm_model = tf.keras.models.load_model(LSTM_MODEL_PATH)
-        st.success("✅ Loaded saved LSTM model.")
-    except Exception as e:
-        st.warning(f"Failed to load LSTM model: {e}. Will retrain.")
-        lstm_model = None
+# helper to load model if exists
+def try_load_model(path):
+    if os.path.exists(path):
+        try:
+            model = tf.keras.models.load_model(path)
+            return model
+        except Exception as e:
+            st.warning(f"Failed to load model at {path}: {e}")
+            return None
+    return None
 
-if lstm_model is None:
-    if auto_train_if_missing:
-        st.info("Training LSTM model (this runs automatically because model is missing)...")
+# load (cached across reruns if available in session)
+if 'lstm_model' not in st.session_state:
+    st.session_state['lstm_model'] = try_load_model(LSTM_MODEL_PATH)
+if 'tcn_model' not in st.session_state:
+    st.session_state['tcn_model'] = try_load_model(TCN_MODEL_PATH)
+
+# decide whether to train now
+do_train_now = auto_train_if_missing and (st.session_state['lstm_model'] is None or st.session_state['tcn_model'] is None)
+if do_train_button:
+    do_train_now = True
+
+if do_train_now:
+    # Train LSTM if missing
+    if st.session_state['lstm_model'] is None:
+        st.info("Training LSTM model...")
         lstm_model = build_lstm((seq_len,1))
         es = callbacks.EarlyStopping(monitor='val_loss', patience=8, restore_best_weights=True)
         rl = callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=1e-6)
-        with st.spinner("Training LSTM..."):
-            lstm_model.fit(X_train, y_train, validation_data=(X_val, y_val), epochs=EPOCHS, batch_size=BATCH, callbacks=[es, rl], verbose=1)
-        try:
-            lstm_model.save(LSTM_MODEL_PATH)
-            st.success("Saved LSTM model.")
-        except Exception as e:
-            st.warning(f"Could not save LSTM model: {e}")
+        with st.spinner("Training LSTM... this can take time"):
+            try:
+                lstm_model.fit(X_train, y_train, validation_data=(X_val, y_val), epochs=EPOCHS, batch_size=BATCH, callbacks=[es, rl], verbose=1)
+                lstm_model.save(LSTM_MODEL_PATH)
+                st.success("Saved LSTM model.")
+                st.session_state['lstm_model'] = lstm_model
+            except Exception as e:
+                st.error(f"LSTM training failed: {e}")
+                st.stop()
     else:
-        st.error("LSTM model missing and auto-train disabled.")
-        st.stop()
+        st.success("✅ Loaded saved LSTM model (from file or session).")
 
-# ---------------------------
-# Load or train TCN
-# ---------------------------
-tcn_model = None
-if os.path.exists(TCN_MODEL_PATH):
-    try:
-        tcn_model = tf.keras.models.load_model(TCN_MODEL_PATH)
-        st.success("✅ Loaded saved TCN model.")
-    except Exception as e:
-        st.warning(f"Failed to load TCN model: {e}. Will retrain.")
-        tcn_model = None
-
-if tcn_model is None:
-    if auto_train_if_missing:
-        st.info("Training TCN model (this runs automatically because model is missing)...")
+    # Train TCN if missing
+    if st.session_state['tcn_model'] is None:
+        st.info("Training TCN model...")
         tcn_model = build_tcn((seq_len,1))
         es = callbacks.EarlyStopping(monitor='val_loss', patience=8, restore_best_weights=True)
         rl = callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=1e-6)
-        with st.spinner("Training TCN..."):
-            tcn_model.fit(X_train, y_train, validation_data=(X_val, y_val), epochs=EPOCHS, batch_size=BATCH, callbacks=[es, rl], verbose=1)
-        try:
-            tcn_model.save(TCN_MODEL_PATH)
-            st.success("Saved TCN model.")
-        except Exception as e:
-            st.warning(f"Could not save TCN model: {e}")
+        with st.spinner("Training TCN... this can take time"):
+            try:
+                tcn_model.fit(X_train, y_train, validation_data=(X_val, y_val), epochs=EPOCHS, batch_size=BATCH, callbacks=[es, rl], verbose=1)
+                tcn_model.save(TCN_MODEL_PATH)
+                st.success("Saved TCN model.")
+                st.session_state['tcn_model'] = tcn_model
+            except Exception as e:
+                st.error(f"TCN training failed: {e}")
+                st.stop()
     else:
-        st.error("TCN model missing and auto-train disabled.")
-        st.stop()
+        st.success("✅ Loaded saved TCN model (from file or session).")
+
+# if models still missing after attempted auto-train, stop
+if st.session_state['lstm_model'] is None or st.session_state['tcn_model'] is None:
+    st.warning("Models not available. Use the Train Models button or enable Auto-train in sidebar.")
+    st.stop()
+
+lstm_model = st.session_state['lstm_model']
+tcn_model = st.session_state['tcn_model']
 
 # ---------------------------
 # Evaluate both models on identical test set
@@ -251,29 +343,27 @@ if len(X_test) == 0:
     st.error("Not enough test sequences to evaluate. Adjust history/lookback.")
     st.stop()
 
-# LSTM predictions
-preds_l_scaled = lstm_model.predict(X_test)
+# Predictions (scaled back)
+preds_l_scaled = lstm_model.predict(X_test, verbose=0)
 preds_l = scaler.inverse_transform(preds_l_scaled).flatten()
-# TCN predictions
-preds_t_scaled = tcn_model.predict(X_test)
+preds_t_scaled = tcn_model.predict(X_test, verbose=0)
 preds_t = scaler.inverse_transform(preds_t_scaled).flatten()
-# ground truth
 y_test_inv = scaler.inverse_transform(y_test).flatten()
 
 # metrics
 mae_l = mean_absolute_error(y_test_inv, preds_l)
 mse_l = mean_squared_error(y_test_inv, preds_l)
 rmse_l = np.sqrt(mse_l)
-mask = y_test_inv != 0
-mape_l = np.mean(np.abs((y_test_inv[mask] - preds_l[mask]) / y_test_inv[mask]))*100 if mask.sum()>0 else np.nan
+mask_l = y_test_inv != 0
+mape_l = np.mean(np.abs((y_test_inv[mask_l] - preds_l[mask_l]) / y_test_inv[mask_l]))*100 if mask_l.sum()>0 else np.nan
 
 mae_t = mean_absolute_error(y_test_inv, preds_t)
 mse_t = mean_squared_error(y_test_inv, preds_t)
 rmse_t = np.sqrt(mse_t)
-mask = y_test_inv != 0
-mape_t = np.mean(np.abs((y_test_inv[mask] - preds_t[mask]) / y_test_inv[mask]))*100 if mask.sum()>0 else np.nan
+mask_t = y_test_inv != 0
+mape_t = np.mean(np.abs((y_test_inv[mask_t] - preds_t[mask_t]) / y_test_inv[mask_t]))*100 if mask_t.sum()>0 else np.nan
 
-# show metrics (same UI style as LSTM earlier)
+# show metrics
 st.subheader("📌 Error Metrics — LSTM vs TCN")
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("LSTM RMSE", f"{rmse_l:.4f}")
@@ -299,7 +389,7 @@ st.write(plot_df.head(50))
 
 # plot actual vs preds
 st.subheader("📉 Actual Close Price vs Predicted Close Price (LSTM & TCN)")
-fig = plt.figure(figsize=(15,6))
+fig = plt.figure(figsize=(12,5))
 plt.plot(plot_df.index, plot_df['Actual'], label='Actual', linewidth=2)
 plt.plot(plot_df.index, plot_df['LSTM_Pred'], label='LSTM Prediction')
 plt.plot(plot_df.index, plot_df['TCN_Pred'], label='TCN Prediction')
@@ -312,14 +402,14 @@ plot_df['LSTM_abs_err'] = np.abs(plot_df['Actual'] - plot_df['LSTM_Pred'])
 plot_df['TCN_abs_err'] = np.abs(plot_df['Actual'] - plot_df['TCN_Pred'])
 
 st.subheader("📈 Absolute Error Over Time")
-fig_e = plt.figure(figsize=(15,4))
+fig_e = plt.figure(figsize=(12,3))
 plt.plot(plot_df.index, plot_df['LSTM_abs_err'], label='LSTM abs err', alpha=0.8)
 plt.plot(plot_df.index, plot_df['TCN_abs_err'], label='TCN abs err', alpha=0.8)
 plt.legend(); plt.xlabel("Date"); plt.ylabel("Absolute Error")
 st.pyplot(fig_e)
 
 # ---------------------------
-# Future predictions (same 10 days as original)
+# Future predictions (same 10 business days)
 # ---------------------------
 N_future_days = 10
 last_seq = values[-seq_len:].reshape(seq_len,1)
@@ -345,10 +435,10 @@ f_t = predict_future(tcn_model, last_seq_scaled, N_future_days, scaler)
 future_df = pd.DataFrame({'LSTM': f_l, 'TCN': f_t}, index=future_dates)
 st.write(future_df)
 
-figf = plt.figure(figsize=(10,5))
+figf = plt.figure(figsize=(10,4))
 plt.plot(future_df.index, future_df['LSTM'], marker='o', label='LSTM future')
 plt.plot(future_df.index, future_df['TCN'], marker='o', label='TCN future')
 plt.legend(); plt.xlabel("Date"); plt.ylabel("Predicted Price")
 st.pyplot(figf)
 
-st.info("Note: models were trained/evaluated on identical splits and scaler was fit only on training. TCN was given a stronger configuration. If TCN still doesn't beat LSTM, try increasing epochs, dilation range, or model capacity (outside this minimal UI).")
+st.info("Note: models were trained/evaluated on identical splits and scaler was fit only on training. Use 'Train models' in the sidebar to control training manually. Increase epochs / dilation range if you want to try making TCN stronger.")
